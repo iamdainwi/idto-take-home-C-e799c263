@@ -1,5 +1,6 @@
 import importlib
 import sys
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,6 +23,11 @@ def service(provider, monkeypatch):
     monkeypatch.setattr(service_app, "http", provider)
     monkeypatch.setattr(service_app, "PROVIDER_URL", "http://provider")
     service_app.LEDGER.clear()
+    # The original service only has a ledger. Keep the same fixture usable for both runs.
+    if hasattr(service_app, "SUBMISSIONS"):
+        monkeypatch.setattr(service_app, "STATE_LOCK", threading.Lock())
+        service_app.SUBMISSIONS.clear()
+        service_app.IN_FLIGHT.clear()
     return TestClient(service_app.app, raise_server_exceptions=False)
 
 

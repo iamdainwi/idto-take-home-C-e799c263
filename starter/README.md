@@ -56,3 +56,86 @@ reuse the key with any valid body. Requests without a submission ID are independ
 
 The ledger and submission cache live in memory. Restarting the process clears
 both, and separate workers do not share them.
+
+## Part 3 — Ticket #5823 regression runs
+
+The original service is preserved in Git at `ca9a721f9a51fd2b2f0a68a9fe6174f9b37f2ddc`.
+Run from `starter/` with the repository's virtual environment at `../.venv`.
+The baseline uses a temporary export and the same fixture and tests as the fix.
+Both runs below used Python 3.13.15. Pytest's short summary omits captured logs
+because the original service printed sensitive input and raw replies.
+
+### Before
+
+```sh
+PYTHON="$PWD/../.venv/bin/python"
+BASE=$(mktemp -d)
+git -C .. archive ca9a721:starter | tar -x -C "$BASE"
+cp tests/conftest.py tests/test_service_regression.py "$BASE/tests/"
+(cd "$BASE" && "$PYTHON" -m pytest -q --tb=no --disable-warnings --color=no tests/test_service_regression.py)
+```
+
+```text
+FFFFFFFFFFFFFFFFFFFFFFF.FFFFF.                                           [100%]
+=========================== short test summary info ============================
+FAILED tests/test_service_regression.py::test_llp_schema_and_date - Assertion...
+FAILED tests/test_service_regression.py::test_outage_then_recovery - assert '...
+FAILED tests/test_service_regression.py::test_e214_retries_never_charge - Ass...
+FAILED tests/test_service_regression.py::test_sensitive_logs - assert '27BRKN...
+FAILED tests/test_service_regression.py::test_replay_and_isolation[found] - A...
+FAILED tests/test_service_regression.py::test_replay_and_isolation[no-match]
+FAILED tests/test_service_regression.py::test_normalized_input_and_conflicts
+FAILED tests/test_service_regression.py::test_bad_request[org] - AssertionErr...
+FAILED tests/test_service_regression.py::test_bad_request[empty] - AssertionE...
+FAILED tests/test_service_regression.py::test_bad_request[json] - AssertionEr...
+FAILED tests/test_service_regression.py::test_bad_request[array] - AssertionE...
+FAILED tests/test_service_regression.py::test_bad_request[missing] - Assertio...
+FAILED tests/test_service_regression.py::test_bad_request[format] - Assertion...
+FAILED tests/test_service_regression.py::test_bad_request[director] - Asserti...
+FAILED tests/test_service_regression.py::test_provider_errors[rejected] - Ass...
+FAILED tests/test_service_regression.py::test_provider_errors[throttle] - Ass...
+FAILED tests/test_service_regression.py::test_provider_errors[truncated] - As...
+FAILED tests/test_service_regression.py::test_unusable_reply[missing] - Asser...
+FAILED tests/test_service_regression.py::test_unusable_reply[incomplete] - As...
+FAILED tests/test_service_regression.py::test_unusable_reply[unknown] - Asser...
+FAILED tests/test_service_regression.py::test_unusable_reply[date] - Assertio...
+FAILED tests/test_service_regression.py::test_concurrent_requests[False] - As...
+FAILED tests/test_service_regression.py::test_concurrent_requests[True] - Ass...
+FAILED tests/test_service_regression.py::test_transport_error[ReadTimeout-504-REGISTRY_TIMEOUT]
+FAILED tests/test_service_regression.py::test_transport_error[ConnectError-502-REGISTRY_FAILURE]
+FAILED tests/test_service_regression.py::test_parallel_replay - assert 5 == 1
+FAILED tests/test_service_regression.py::test_invalid_unicode_cannot_be_charged_or_cached
+FAILED tests/test_service_regression.py::test_throttle_in_successful_http_response
+28 failed, 2 passed, 1 warning in 2.91s
+```
+
+All 28 failures were assertion failures. The original already passed the independent
+checks without a submission ID and the missing-organization check on /charge-log.
+It also correctly returned an unbilled 502 on upstream 503. The outage regression
+caught the raw HTML in logs and verifies a fresh attempt after recovery.
+
+### After
+
+```sh
+PYTHON="$PWD/../.venv/bin/python"
+"$PYTHON" -m pytest -q --tb=no --disable-warnings --color=no tests/test_service_regression.py
+```
+
+```text
+..............................                                           [100%]
+30 passed, 1 warning in 3.20s
+```
+
+### Service behaviour and limits
+
+The service accepts both entity formats and renders the legacy response before
+booking a charge. Only a valid result or explicit no-match can be charged.
+A matching concurrent request waits for the owner and retries if the owner fails.
+A different body conflicts immediately. The comparison uses a digest of the full
+JSON object after normalizing only the registration number. Each actual lookup
+uses a fresh provider UUID for the same partner-scope reasons as the wrapper.
+
+The ledger, successful submissions and in-flight coordination are local to one
+process. Multiple workers or restarts require a shared transactional ledger and
+submission store for the same guarantees. Upstream outages and E214 can still
+occur. The service returns an unbilled error and permits a later attempt.
