@@ -49,7 +49,10 @@ Within one wrapper process, we coordinate concurrent requests and cache successf
 lookups (including `NO_MATCH`) by organization and submission ID. Matching replays
 skip the provider and incur no additional charge. Failed attempts leave no cached
 result. A retry gets a new UUID, as the provider requires after a timeout.
-Requests without a submission ID are independent lookups.
+While a lookup is in progress, a different normalized body for the same key
+immediately returns 409, even if the lookup later fails. Matching requests wait
+and can retry after failure. Once a failed lookup finishes, a new request can
+reuse the key with any valid body. Requests without a submission ID are independent.
 
 The ledger and submission cache live in memory. Restarting the process clears
 both, and separate workers do not share them.

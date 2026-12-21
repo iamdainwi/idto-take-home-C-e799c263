@@ -486,14 +486,20 @@ def test_logs_never_contain_sensitive_data(wrapper, provider, caplog):
     assert "27**********481" in wrapper_logs
 
 
-def test_inflight_submission_conflict_on_different_body(wrapper, monkeypatch):
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_inflight_submission_conflict_on_different_body(wrapper, monkeypatch, first_fails):
     wrapper_mod = importlib.import_module("wrapper.app")
     entered = threading.Event()
     release = threading.Event()
 
+    calls = []
+
     def slow_handler(request):
+        calls.append(request)
         entered.set()
         assert release.wait(timeout=5)
+        if first_fails and len(calls) == 1:
+            return httpx.Response(503)
         return httpx.Response(
             200,
             json={
@@ -522,13 +528,28 @@ def test_inflight_submission_conflict_on_different_body(wrapper, monkeypatch):
             headers={"X-Org-Id": "org_demo", "X-Submission-Id": "s-conflict"},
             json={"registration_number": VALID_REG, "purpose": "renewal"},
         )
-        threading.Event().wait(0.05)
-        release.set()
+        try:
+            r2 = fut2.result(timeout=3)
+            assert_envelope(r2, http_status=409, error_code="SUBMISSION_CONFLICT", billed=False)
+        finally:
+            release.set()
         r1 = fut1.result(timeout=5)
-        r2 = fut2.result(timeout=5)
 
-    assert_envelope(r1, http_status=200, error_code=None, billed=True)
-    assert_envelope(r2, http_status=409, error_code="SUBMISSION_CONFLICT", billed=False)
+    assert len(calls) == 1
+    headers = {"X-Org-Id": "org_demo", "X-Submission-Id": "s-conflict"}
+    if first_fails:
+        assert_envelope(r1, http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+        assert wrapper.get("/v1/billing", headers=headers).json()["charges"] == []
+        # A new request after the failure may reuse the ID with a different body.
+        retry = wrapper.post(
+            "/v1/validate", headers=headers,
+            json={"registration_number": VALID_REG, "purpose": "renewal"},
+        )
+        assert_envelope(retry, http_status=200, error_code=None, billed=True)
+        assert len(calls) == 2
+    else:
+        assert_envelope(r1, http_status=200, error_code=None, billed=True)
+    assert wrapper.get("/v1/billing", headers=headers).json()["total"] == "6.00"
 
 
 def test_health_endpoint(wrapper):

@@ -29,7 +29,7 @@ http = httpx.Client(timeout=30.0)
 STATE_LOCK = threading.Lock()
 LEDGER: list[dict] = []
 SUBMISSIONS: dict[tuple[str, str], dict] = {}
-IN_FLIGHT: dict[tuple[str, str], threading.Event] = {}
+IN_FLIGHT: dict[tuple[str, str], tuple[str, threading.Event]] = {}
 
 
 def mask_registration_number(reg_no: str) -> str:
@@ -226,11 +226,18 @@ def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, can
                     "Submission ID has already been used with a different request body.",
                 )
 
-            in_flight_done = IN_FLIGHT.get(key)
-            if in_flight_done is None:
+            pending = IN_FLIGHT.get(key)
+            if pending is None:
                 done_event = threading.Event()
-                IN_FLIGHT[key] = done_event
+                IN_FLIGHT[key] = (canonical_body, done_event)
                 break
+
+            pending_body, in_flight_done = pending
+            if pending_body != canonical_body:
+                return envelope(
+                    "SUBMISSION_CONFLICT",
+                    "Submission ID is in use with a different request body.",
+                )
 
         log.info("submission_wait_inflight")
         in_flight_done.wait()
@@ -239,8 +246,7 @@ def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, can
         return _lookup_and_bill(org_id, submission_id, reg_no, canonical_body)
     finally:
         with STATE_LOCK:
-            if IN_FLIGHT.get(key) is done_event:
-                del IN_FLIGHT[key]
+            del IN_FLIGHT[key]
             done_event.set()
 
 
