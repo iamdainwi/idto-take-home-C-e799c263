@@ -1,45 +1,32 @@
 # Stuck log
 
-## 1. Invalid provider data still caused a charge
+## 1. A failed response still cost INR 6
 
-**Trying to do:** Make sure a successful HTTP response with unusable entity data
-could not produce a customer charge.
+I wanted to make sure unusable registry data could never trigger a charge.
+I asked for a wrapper review. The initial tests passed, but the AI review
+reproduced a 500 with invalid Unicode and found a charge in the ledger.
+I asked for a fix and regression coverage.
 
-**What I tried:** I reproduced an HTTP 500 caused by invalid Unicode and checked
-the order of response rendering, billing, and submission caching.
+The problem was the order of operations. A parsed record could still fail
+when converted to response bytes. The AI-assisted fix renders the response
+before billing or caching. The tests cover requests with and without a
+submission ID and check that a later valid attempt succeeds.
 
-**How I got unstuck:** I moved response rendering ahead of billing and caching,
-then added a regression test for the unusable response.
+Next time I would check the response, ledger and retry together whenever
+a test exercises malformed data.
 
-**Next time:** I would test malformed and unencodable provider data before
-considering the success path complete.
+## 2. A conflicting request could slip through after a failure
 
-## 2. A different body reused an in-flight submission ID
+I wanted to decide when a submission ID becomes reserved. After the AI
+review called Part 1 complete, I raised the case of a different body arriving
+while the first request was pending. If the first request failed, the second
+could wake up to an empty cache and start a lookup. I asked for a regression
+test and an explicit decision.
 
-**Trying to do:** Decide the correct behaviour when two concurrent requests used
-the same submission ID with different bodies.
+The fix in `1f27b79` compares the bodies before waiting. A mismatch gets
+409 immediately. A matching request can wait and retry after failure.
+The regression test holds the first request open and checks the conflict
+before allowing the first request to succeed or fail.
 
-**What I tried:** After an initial review called Part 1 complete, I raised the
-case where the first request failed while the second request was waiting.
-
-**How I got unstuck:** I compared the body as soon as the ID was found in flight,
-returned 409 for a mismatch, and tested both success and failure of the first
-request. The fix was committed as `1f27b79`.
-
-**Next time:** I would include in-flight conflicts and first-request failures in
-the original idempotency test plan.
-
-## 3. Bounding the whole request, not only provider I/O
-
-**Trying to do:** Enforce the 11-second budget when time was also spent waiting
-for a worker, a concurrent submission, or a retry delay.
-
-**What I tried:** I separated the per-attempt timeout from the overall deadline
-and exercised timeouts, backoff, late replies, and concurrent waiting with
-offline transports and simulated time.
-
-**How I got unstuck:** I used a monotonic deadline and tests for budget expiry
-during provider calls and waits, then checked the full suite.
-
-**Next time:** I would define the budget boundary before implementing retries so
-queueing and waiting are included from the start.
+Next time I would include both possible outcomes of the first request in
+the initial concurrency tests.

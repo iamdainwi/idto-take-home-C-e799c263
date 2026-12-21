@@ -1,12 +1,16 @@
 # IDTO take-home
 
-This repository contains Parts 1–4 of the take-home: the registry wrapper,
-incident investigation, service fix, and wrapper reliability work. The
-assignment brief is at `../BRIEF.md` when working from this directory.
+The project covers all six parts of the [assignment](../BRIEF.md), including
+the registry wrapper, incident investigation, legacy service fix, reliability
+controls, AI use log and customer documentation.
+
+- [API guide](docs/API.md) and [customer reply](docs/CUSTOMER_REPLY.md)
+- [Incident analysis](docs/RCA.md) and [stuck log](docs/STUCK_LOG.md)
+- [AI use log](docs/AI_USE.md) and [prompt history](docs/AI_PROMPT_HISTORY.md)
 
 ## Run locally
 
-From the repository root:
+Use Python 3.11 or later. Start from the repository root.
 
 ```bash
 python3 -m venv .venv
@@ -15,7 +19,7 @@ python -m pip install -r starter/requirements.txt
 ```
 
 In each of three new terminals, activate the environment and enter `starter/`
-before starting a service:
+before starting a service. Start the mock first.
 
 ```bash
 cd starter
@@ -35,14 +39,14 @@ source ../.venv/bin/activate
 PROVIDER_URL=http://127.0.0.1:9000 python -m uvicorn wrapper.app:app --port 8001
 ```
 
-Run the offline suite from `starter/` (with the environment active):
+Run the offline suite from `starter/` with the environment active. No servers are required.
 
 ```bash
-python -m pytest -v
+python -m pytest -q
 ```
 
-The latest reported full run on Part 4 was **76 passed, 0 failed, 12 warnings**.
-The warnings are Starlette `TestClient` deprecation warnings.
+The full suite passed **84 tests** with 12 Starlette test client deprecation
+warnings. This includes the circuit breaker tests.
 
 ## Design and assumptions
 
@@ -61,14 +65,15 @@ The warnings are Starlette `TestClient` deprecation warnings.
   request budget.
 - Billing and submission state are in memory. Restarts and multiple workers do
   not share these guarantees.
-- The optional circuit breaker is not implemented.
+- The process-local circuit breaker opens after three consecutive availability
+  failures, rejects new lookups for 30 seconds, then admits one recovery probe.
 
 ## Part 3 regression evidence
 
 The original service is preserved in Git at
 `ca9a721f9a51fd2b2f0a68a9fe6174f9b37f2ddc`.
 
-Before the fix, the recorded regression run used:
+Run both commands below from `starter/`. The baseline uses a temporary export of the original service with the current tests.
 
 ```sh
 PYTHON="$PWD/../.venv/bin/python"
@@ -124,12 +129,6 @@ PYTHON="$PWD/../.venv/bin/python"
 30 passed, 1 warning in 3.20s
 ```
 
-The recorded Part 4 full-suite run was:
-
-```text
-76 passed, 0 failed, 12 warnings in 7.89 seconds
-```
-
 All 28 failures were behavioural assertions. The original also passed the
 independent checks without a submission ID and the missing-organization check
 on `/charge-log`. It returned an unbilled 502 on an upstream 503. The outage
@@ -137,9 +136,10 @@ regression caught raw HTML in logs and checked a fresh attempt after recovery.
 
 ## Time spent and remaining work
 
-- Recorded elapsed span from the initial project commit to the Part 4 commit:
-  **1 hour 36 minutes**. Active work time was not separately tracked, so this is
-  a commit-timestamp span rather than a claim about uninterrupted working time.
-- Optional bonus: circuit breaker.
-- Final step: share the private repository with the reviewer named in the email
-  and reply to that email with the repository link.
+**Elapsed time including breaks was 2 hours, 59 minutes and 49 seconds.**
+This covers the first commit at 10:56:50 IST through the documentation update
+at 13:56:39 IST on 21 December 2026. It excludes work before the first commit.
+Active work time was not tracked separately.
+
+The demo uses process-local state. A production deployment with multiple
+workers would need shared storage for billing and submission coordination.

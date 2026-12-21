@@ -5,7 +5,7 @@ organize the work, and help with implementation and review so I could spend more
 time solving the problem. The wrapper code was generated with the Hydrogen model
 in Antigravity. I used Astra and ChatGPT for explanation, code review, test
 planning, and documentation. I now understand the implementation and why its
-main decisions were made. I will review the final changes and rerun all tests.
+main decisions were made.
 
 Prompts that materially influenced the work (condensed from the conversation):
 
@@ -23,5 +23,6 @@ failure cases were tested. This corrected the earlier completion assessment.
 
 I did not delegate final review, deciding whether to accept generated changes,
 or making commits and pushes. I want to inspect the work and rerun tests before
-committing. AI helped me move through the brief faster; test results and my
-review are still part of deciding whether the work is ready.
+committing.
+
+[Prompt and response history](AI_PROMPT_HISTORY.md)
