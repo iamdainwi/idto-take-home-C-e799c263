@@ -139,3 +139,37 @@ The ledger, successful submissions and in-flight coordination are local to one
 process. Multiple workers or restarts require a shared transactional ledger and
 submission store for the same guarantees. Upstream outages and E214 can still
 occur. The service returns an unbilled error and permits a later attempt.
+
+## Part 4 — Wrapper deadlines and retries
+
+`POST /v1/validate` starts an **11-second** deadline before reading the body.
+It includes waiting for a matching submission, worker queue time, provider calls
+and backoff. Each attempt gets at most **3.5 seconds**, capped by the remaining
+budget. A monotonic clock determines the remaining time. HTTPX applies timeouts
+per I/O phase, so an asynchronous timer also bounds the whole attempt and a
+second timer bounds the request. Expiry returns HTTP 504, `REGISTRY_TIMEOUT`,
+with `billed: false`. An expired waiter leaves the original lookup alone.
+
+| Outcome | Automatic retry policy |
+|---|---|
+| Connect error, connect timeout or pool timeout | Up to two retries (three attempts total). Wait 250 ms then 500 ms to give connectivity or the pool time to recover. Stop if the next delay would consume the remaining budget. |
+| Read/write timeout or attempt timer expires | Return 504. The request may already have reached the provider. |
+| HTTP 429 or E388 inside HTTP 200 | Return 429 immediately. Every throttle consumes provider quota. |
+| Any other delivered response, including 5xx, malformed JSON or unusable DONE | No retry. A delivered answer may be cached or billable. |
+| Other transport failure | Return 502 because delivery is uncertain. |
+
+Only failures before sending are automatically retried. Exhausted connection
+errors return 502 and exhausted timeouts return 504. Each attempt gets a new
+`X-Call-Id`. A timeout before delivery leaves no stored key under the provider
+contract. Reusing a delivered key would replay its answer. The wrapper never
+automatically repeats a delivered lookup. A fresh client request after failure
+also gets a new key. Only a successful final result can book a customer charge.
+
+A synchronous HTTP worker can finish after the caller times out. Only the
+awaiting request can publish a result or charge, so a late worker cannot do
+either. A fresh submission after an ambiguous timeout may still consume provider
+quota if the earlier call completed upstream.
+
+The offline tests use HTTPX MockTransport because Starlette TestClient ignores
+HTTP timeouts. A virtual clock checks the 3.5 + 0.25 + 3.5 + 0.5 + 3.25 second
+schedule. Short real timers check stalled I/O, backoff and submission waiting.

@@ -1,3 +1,5 @@
+import asyncio
+from concurrent.futures import Future
 from datetime import datetime
 from decimal import Decimal
 import json
@@ -11,7 +13,7 @@ import uuid
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from starlette.concurrency import run_in_threadpool
+from anyio import to_thread
 
 from common.envelope import SUCCESS_CODES, envelope
 
@@ -24,12 +26,17 @@ if not log.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 app = FastAPI(title="Wrapper Service", version="1.0.0")
-http = httpx.Client(timeout=30.0)
+ATTEMPT_SECONDS = 3.5
+REQUEST_SECONDS = 11.0
+RETRY_DELAYS = (0.25, 0.5)
+http = httpx.Client(timeout=ATTEMPT_SECONDS)
+_now = time.monotonic
+_pause = asyncio.sleep
 
 STATE_LOCK = threading.Lock()
 LEDGER: list[dict] = []
 SUBMISSIONS: dict[tuple[str, str], dict] = {}
-IN_FLIGHT: dict[tuple[str, str], tuple[str, threading.Event]] = {}
+IN_FLIGHT: dict[tuple[str, str], tuple[str, Future[None]]] = {}
 
 
 def mask_registration_number(reg_no: str) -> str:
@@ -92,28 +99,57 @@ def _parse_entity(entity: object) -> dict | None:
     }
 
 
-def _call_provider(reg_no: str) -> tuple[str | None, str, dict | None]:
-    """Query the registry provider and map the response to (error_code, message, data)."""
-    call_id = str(uuid.uuid4())
-    started = time.monotonic()
-    try:
-        resp = http.post(
-            f"{PROVIDER_URL}/api/v3/entity/fetch",
-            json={"brn": reg_no},
-            headers={"X-Call-Id": call_id},
-        )
-    except httpx.TimeoutException:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        log.warning("provider_timeout call_id=%s elapsed_ms=%d",
-                    call_id, elapsed_ms)
-        return "REGISTRY_TIMEOUT", "The registry provider timed out.", None
-    except httpx.HTTPError as exc:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        log.warning("provider_http_error call_id=%s elapsed_ms=%d err=%s",
-                    call_id, elapsed_ms, type(exc).__name__)
-        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+def _post(reg_no: str, call_id: str, expires: float) -> httpx.Response:
+    # Worker queue time counts too. Never start an expired request.
+    remaining = expires - _now()
+    if remaining <= 0:
+        raise TimeoutError
+    return http.post(
+        f"{PROVIDER_URL}/api/v3/entity/fetch",
+        json={"brn": reg_no},
+        headers={"X-Call-Id": call_id},
+        timeout=remaining,
+    )
 
-    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+async def _call_provider(reg_no: str, deadline: float) -> tuple[str | None, str, dict | None]:
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        started = _now()
+        expires = min(deadline, started + ATTEMPT_SECONDS)
+        if expires <= started:
+            raise TimeoutError
+        call_id = str(uuid.uuid4())
+        try:
+            # HTTPX timeouts apply per I/O phase. Bound the whole attempt as well.
+            async with asyncio.timeout(expires - started):
+                resp = await to_thread.run_sync(
+                    _post, reg_no, call_id, expires, abandon_on_cancel=True
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # Only retry failures known to precede delivery of the request.
+            if _now() >= deadline:
+                raise TimeoutError from exc
+            if attempt == len(RETRY_DELAYS):
+                if isinstance(exc, httpx.TimeoutException):
+                    raise TimeoutError from exc
+                return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+            delay = RETRY_DELAYS[attempt]
+            if _now() + delay >= deadline:
+                raise TimeoutError from exc
+            log.warning("provider_retry call_id=%s delay=%s", call_id, delay)
+            await _pause(delay)
+            continue
+        except httpx.TimeoutException as exc:
+            raise TimeoutError from exc
+        except httpx.HTTPError:
+            return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+
+        if _now() >= expires:
+            raise TimeoutError
+        return _map_response(reg_no, resp, call_id, int((_now() - started) * 1000))
+
+
+def _map_response(reg_no: str, resp: httpx.Response, call_id: str, elapsed_ms: int):
     if resp.status_code == 429:
         log.warning("provider_throttled call_id=%s http=429 elapsed_ms=%d",
                     call_id, elapsed_ms)
@@ -177,8 +213,8 @@ def _record_charge_locked(org_id: str, submission_id: str | None, error_code: st
              error_code, PRICE_PER_CHECK)
 
 
-def _lookup_and_bill(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str):
-    error_code, message, data = _call_provider(reg_no)
+async def _lookup_and_bill(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str, deadline: float):
+    error_code, message, data = await _call_provider(reg_no, deadline)
     if error_code not in SUCCESS_CODES:
         return envelope(error_code, message, billed=False)
 
@@ -190,6 +226,8 @@ def _lookup_and_bill(org_id: str, submission_id: str | None, reg_no: str, canoni
         return envelope("REGISTRY_FAILURE", "The registry provider returned an unusable response.")
 
     with STATE_LOCK:
+        if _now() >= deadline:
+            raise TimeoutError
         _record_charge_locked(org_id, submission_id, error_code)
         if submission_id is not None:
             SUBMISSIONS[(org_id, submission_id)] = {
@@ -201,10 +239,10 @@ def _lookup_and_bill(org_id: str, submission_id: str | None, reg_no: str, canoni
     return response
 
 
-def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str):
+async def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str, deadline: float):
     """Coordinate submission-id deduplication/in-flight waiting and run provider validation."""
     if submission_id is None:
-        return _lookup_and_bill(org_id, None, reg_no, canonical_body)
+        return await _lookup_and_bill(org_id, None, reg_no, canonical_body, deadline)
 
     key = (org_id, submission_id)
     while True:
@@ -228,7 +266,7 @@ def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, can
 
             pending = IN_FLIGHT.get(key)
             if pending is None:
-                done_event = threading.Event()
+                done_event = Future()
                 IN_FLIGHT[key] = (canonical_body, done_event)
                 break
 
@@ -240,14 +278,14 @@ def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, can
                 )
 
         log.info("submission_wait_inflight")
-        in_flight_done.wait()
+        await asyncio.shield(asyncio.wrap_future(in_flight_done))
 
     try:
-        return _lookup_and_bill(org_id, submission_id, reg_no, canonical_body)
+        return await _lookup_and_bill(org_id, submission_id, reg_no, canonical_body, deadline)
     finally:
         with STATE_LOCK:
             del IN_FLIGHT[key]
-            done_event.set()
+            done_event.set_result(None)
 
 
 @app.exception_handler(RequestValidationError)
@@ -262,6 +300,15 @@ def health():
 
 @app.post("/v1/validate")
 async def validate(request: Request):
+    deadline = _now() + REQUEST_SECONDS
+    try:
+        async with asyncio.timeout(REQUEST_SECONDS):
+            return await _validate(request, deadline)
+    except TimeoutError:
+        return envelope("REGISTRY_TIMEOUT", "The registry provider timed out.", billed=False)
+
+
+async def _validate(request: Request, deadline: float):
     org_id = _extract_org_id(request)
     submission_id = _extract_submission_id(request)
     if org_id is None:
@@ -301,7 +348,7 @@ async def validate(request: Request):
     log.info("request_received registration_number=%s",
              mask_registration_number(reg_no))
 
-    return await run_in_threadpool(_execute_validation, org_id, submission_id, reg_no, canonical_body)
+    return await _execute_validation(org_id, submission_id, reg_no, canonical_body, deadline)
 
 
 @app.get("/v1/billing")
