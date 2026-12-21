@@ -112,7 +112,67 @@ def _post(reg_no: str, call_id: str, expires: float) -> httpx.Response:
     )
 
 
-async def _call_provider(reg_no: str, deadline: float) -> tuple[str | None, str, dict | None]:
+class CircuitBreaker:
+    """One circuit per wrapper process. Ignore late results from earlier generations."""
+
+    def __init__(self, threshold=3, cooldown=30.0):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.lock = threading.Lock()
+        self.generation = 0
+        self.failures = 0
+        self.open_until = None
+        self.probing = False
+
+    def admit(self) -> int | None:
+        with self.lock:
+            if self.open_until is not None:
+                if self.probing or _now() < self.open_until:
+                    return None
+                self.probing = True
+            return self.generation
+
+    def finish(self, generation: int, unavailable: bool):
+        with self.lock:
+            if generation != self.generation:
+                return
+            if unavailable:
+                self.failures += 1
+                if self.probing or self.failures >= self.threshold:
+                    self.open_until = _now() + self.cooldown
+                    self.generation += 1
+                    log.warning("registry_circuit_open")
+            else:
+                self.failures = 0
+                self.open_until = None
+                if self.probing:
+                    log.info("registry_circuit_closed")
+            self.probing = False
+
+
+breaker = CircuitBreaker()
+
+
+async def _call_provider(reg_no: str, deadline: float):
+    generation = breaker.admit()
+    if generation is None:
+        return "REGISTRY_DOWN", "The registry is temporarily unavailable.", None
+
+    # Count a logical lookup once, after retries. Release a probe even on cancellation.
+    unavailable = True
+    try:
+        response, call_id, elapsed_ms = await _fetch(reg_no, deadline)
+        unavailable = 500 <= response.status_code < 600
+        return _map_response(reg_no, response, call_id, elapsed_ms)
+    except httpx.TimeoutException as exc:
+        raise TimeoutError from exc
+    except httpx.HTTPError:
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+    finally:
+        breaker.finish(generation, unavailable)
+
+
+async def _fetch(reg_no: str, deadline: float) -> tuple[httpx.Response, str, int]:
     for attempt in range(len(RETRY_DELAYS) + 1):
         started = _now()
         expires = min(deadline, started + ATTEMPT_SECONDS)
@@ -130,23 +190,17 @@ async def _call_provider(reg_no: str, deadline: float) -> tuple[str | None, str,
             if _now() >= deadline:
                 raise TimeoutError from exc
             if attempt == len(RETRY_DELAYS):
-                if isinstance(exc, httpx.TimeoutException):
-                    raise TimeoutError from exc
-                return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+                raise
             delay = RETRY_DELAYS[attempt]
             if _now() + delay >= deadline:
                 raise TimeoutError from exc
             log.warning("provider_retry call_id=%s delay=%s", call_id, delay)
             await _pause(delay)
             continue
-        except httpx.TimeoutException as exc:
-            raise TimeoutError from exc
-        except httpx.HTTPError:
-            return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
 
         if _now() >= expires:
             raise TimeoutError
-        return _map_response(reg_no, resp, call_id, int((_now() - started) * 1000))
+        return resp, call_id, int((_now() - started) * 1000)
 
 
 def _map_response(reg_no: str, resp: httpx.Response, call_id: str, elapsed_ms: int):

@@ -179,3 +179,114 @@ def test_total_timer_interrupts_backoff(wrapper, transport, monkeypatch):
     assert started == [0.25]
     assert len(transport.calls) == 1
     assert total(wrapper) == "0.00"
+
+
+def open_circuit(wrapper, transport):
+    transport.handler = lambda request: httpx.Response(503)
+    for _ in range(3):
+        assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+
+
+def assert_down(response):
+    assert_envelope(response, http_status=503, error_code="REGISTRY_DOWN", billed=False)
+
+
+def test_open_circuit_preserves_replays_and_validation(wrapper, transport):
+    transport.handler = lambda request: httpx.Response(200, json=DONE)
+    saved = {**HEADERS, "X-Submission-Id": "saved"}
+    wrapper.post("/v1/validate", headers=saved, json=BODY)
+    open_circuit(wrapper, transport)
+    assert_down(validate(wrapper))
+    assert_down(wrapper.post("/v1/validate", headers={"X-Org-Id": "other"}, json=BODY))
+    replay = wrapper.post("/v1/validate", headers=saved, json=BODY)
+    assert_envelope(replay, http_status=200, error_code="NO_MATCH", billed=False, replayed=True)
+    conflict = wrapper.post("/v1/validate", headers=saved, json={**BODY, "purpose": "other"})
+    assert conflict.status_code == 409
+    assert wrapper.post("/v1/validate", headers=HEADERS, json={}).status_code == 400
+    assert len(transport.calls) == 4
+    assert total(wrapper) == "6.00"
+
+
+def test_failed_probe_restarts_cooldown(wrapper, transport):
+    open_circuit(wrapper, transport)
+    transport.now = 29.9
+    assert_down(validate(wrapper))
+    transport.now = 30
+    assert_envelope(validate(wrapper), http_status=502, error_code="REGISTRY_FAILURE", billed=False)
+    transport.now = 59
+    assert_down(validate(wrapper))
+    assert len(transport.calls) == 4
+    assert total(wrapper) == "0.00"
+    transport.now = 60
+    transport.handler = lambda request: httpx.Response(200, json=DONE)
+    assert_envelope(validate(wrapper), http_status=200, error_code="NO_MATCH", billed=True)
+    assert wrapper.post("/v1/validate", headers={"X-Org-Id": "demo"}, json=BODY).status_code == 200
+    assert len(transport.calls) == 6
+
+
+def test_single_recovery_probe(wrapper, transport):
+    open_circuit(wrapper, transport)
+    transport.now = 30
+    entered, release = threading.Event(), threading.Event()
+
+    def probe(request):
+        entered.set()
+        assert release.wait(2)
+        return httpx.Response(200, json=DONE)
+
+    transport.handler = probe
+    with ThreadPoolExecutor(1) as pool:
+        owner = pool.submit(validate, wrapper)
+        try:
+            assert entered.wait(1)
+            assert_down(wrapper.post("/v1/validate", headers={"X-Org-Id": "demo"}, json=BODY))
+        finally:
+            release.set()
+        assert owner.result(1).status_code == 200
+    assert len(transport.calls) == 4
+    assert total(wrapper) == "6.00"
+
+
+@pytest.mark.parametrize("error,status,calls", [(httpx.ReadTimeout, 504, 3), (httpx.ConnectError, 502, 9)])
+def test_breaker_counts_logical_failures(wrapper, transport, error, status, calls):
+    def fail(request):
+        raise error("offline")
+
+    transport.handler = fail
+    for _ in range(3):
+        assert validate(wrapper).status_code == status
+    assert_down(validate(wrapper))
+    assert len(transport.calls) == calls
+    assert total(wrapper) == "0.00"
+
+
+@pytest.mark.parametrize("status,body", [(429, {}), (200, {"state": "FAILED", "code": "E214"})])
+def test_reachable_registry_resets_failure_streak(wrapper, transport, status, body):
+    for _ in range(3):
+        transport.handler = lambda request: httpx.Response(503)
+        assert validate(wrapper).status_code == 502
+        assert validate(wrapper).status_code == 502
+        transport.handler = lambda request: httpx.Response(status, json=body)
+        assert validate(wrapper).status_code == (429 if status == 429 else 502)
+    assert len(transport.calls) == 9
+
+
+def test_late_success_cannot_close_newly_opened_circuit(wrapper, transport):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(request):
+        entered.set()
+        assert release.wait(2)
+        return httpx.Response(200, json=DONE)
+
+    transport.handler = slow
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(wrapper.post, "/v1/validate", headers={"X-Org-Id": "demo"}, json=BODY)
+        try:
+            assert entered.wait(1)
+            open_circuit(wrapper, transport)
+        finally:
+            release.set()
+        assert pending.result(1).status_code == 200
+    assert_down(validate(wrapper))
+    assert len(transport.calls) == 4

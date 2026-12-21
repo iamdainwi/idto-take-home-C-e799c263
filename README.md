@@ -1,71 +1,79 @@
-# Starter pack
+# IDTO take-home
 
-Everything runs offline. Python 3.11+. Time: must-do core about 6 hours, total about 8, stop at 9 (see `BRIEF.md`).
+This repository contains Parts 1–4 of the take-home: the registry wrapper,
+incident investigation, service fix, and wrapper reliability work. The
+assignment brief is at `../BRIEF.md` when working from this directory.
 
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-export PYTHONDONTWRITEBYTECODE=1
+## Run locally
 
-uvicorn provider.mock_provider:app --port 9000                            # terminal 1: mock provider
-PROVIDER_URL=http://127.0.0.1:9000 uvicorn service.app:app --port 8000    # terminal 2: current service
-PROVIDER_URL=http://127.0.0.1:9000 uvicorn wrapper.app:app --port 8001    # terminal 3: your wrapper, once it exists
-pytest                                                                     # tests, no servers needed
-```
-
-`requirements.txt` pins the exact versions we tested. On them `pytest` prints a `StarletteDeprecationWarning` about using `httpx` with the test client, and, once your code passes a `timeout` to the test client, one more `StarletteDeprecationWarning` per call saying not to use `timeout` with it. Both are expected and harmless; ignore them.
-
-Try it:
+From the repository root:
 
 ```bash
-curl -s localhost:8000/screen -H 'Content-Type: application/json' \
-  -H 'X-Org-Id: org_demo' -H 'X-Submission-Id: SUB-1' -d '{"registration_number": "27BRKN2014PC481"}'
-curl -s localhost:8000/charge-log -H 'X-Org-Id: org_demo'
-curl -s -X POST localhost:9000/_mode/slow
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r starter/requirements.txt
 ```
 
-## Layout
+In each of three new terminals, activate the environment and enter `starter/`
+before starting a service:
 
-| Path | What it is |
-|---|---|
-| `common/envelope.py` | Our standard response envelope and error codes. Reuse it. |
-| `provider/mock_provider.py` | Mock of the third-party registry provider. |
-| `provider/PROVIDER_DOCS.md` | The provider's partner docs. |
-| `service/app.py` | The current integration, live with customers today. |
-| `support/ticket.md` | The customer ticket. |
-| `support/service.log` | Logs from the current service, Wed 25 Nov evening to Fri 27 Nov. |
-| `tests/` | `conftest.py` wires the service and your wrapper to the mock in-process. `helpers.py` checks the envelope. |
-| `wrapper/` | Create this. Your new integration (Part 1). |
-| `docs/` | Create this. Your documents (Parts 2, 5 and 6). |
+```bash
+cd starter
+source ../.venv/bin/activate
+python -m uvicorn provider.mock_provider:app --port 9000
+```
 
-## Wrapper deduplication
+```bash
+cd starter
+source ../.venv/bin/activate
+PROVIDER_URL=http://127.0.0.1:9000 python -m uvicorn service.app:app --port 8000
+```
 
-The wrapper generates a fresh UUID v4 for the provider's `X-Call-Id` on each
-outbound attempt. The provider shares one key space across all our customers.
-Forwarding a submission ID directly could return another organization's result
-when two customers choose the same ID.
+```bash
+cd starter
+source ../.venv/bin/activate
+PROVIDER_URL=http://127.0.0.1:9000 python -m uvicorn wrapper.app:app --port 8001
+```
 
-Within one wrapper process, we coordinate concurrent requests and cache successful
-lookups (including `NO_MATCH`) by organization and submission ID. Matching replays
-skip the provider and incur no additional charge. Failed attempts leave no cached
-result. A retry gets a new UUID, as the provider requires after a timeout.
-While a lookup is in progress, a different normalized body for the same key
-immediately returns 409, even if the lookup later fails. Matching requests wait
-and can retry after failure. Once a failed lookup finishes, a new request can
-reuse the key with any valid body. Requests without a submission ID are independent.
+Run the offline suite from `starter/` (with the environment active):
 
-The ledger and submission cache live in memory. Restarting the process clears
-both, and separate workers do not share them.
+```bash
+python -m pytest -v
+```
 
-## Part 3 — Ticket #5823 regression runs
+The reported full run after adding the Part 4 circuit breaker was **84 passed,
+0 failed, 12 warnings**. The warnings are Starlette `TestClient` deprecation
+warnings. Rerun the full suite after reviewing the latest changes.
 
-The original service is preserved in Git at `ca9a721f9a51fd2b2f0a68a9fe6174f9b37f2ddc`.
-Run from `starter/` with the repository's virtual environment at `../.venv`.
-The baseline uses a temporary export and the same fixture and tests as the fix.
-Both runs below used Python 3.13.15. Pytest's short summary omits captured logs
-because the original service printed sensitive input and raw replies.
+The AI use record, stuck log, API guide, and chronological prompt history are
+under `docs/`.
 
-### Before
+## Design and assumptions
+
+- The wrapper validates and normalizes registration numbers before calling the
+  registry. It maps provider responses to the common envelope and charges INR
+  6.00 only for completed found or no-match results.
+- Customer submission IDs are scoped by organization. Matching successful
+  requests replay without another charge; different bodies conflict. Errors are
+  not cached.
+- Provider call IDs are fresh UUIDs per attempt because provider keys are
+  partner-scoped and must not leak one customer's result to another.
+- The reliability policy allows up to three attempts for connection errors,
+  connection timeouts, and pool timeouts. It never retries a delivered result,
+  throttle, 5xx, or read/write timeout because delivery or billing may be
+  uncertain. Attempts are bounded by 3.5 seconds each and an 11-second total
+  request budget.
+- Billing and submission state are in memory. Restarts and multiple workers do
+  not share these guarantees.
+- The process-local circuit breaker opens after three consecutive availability
+  failures, rejects new lookups for 30 seconds, then admits one recovery probe.
+
+## Part 3 regression evidence
+
+The original service is preserved in Git at
+`ca9a721f9a51fd2b2f0a68a9fe6174f9b37f2ddc`.
+
+Before the fix, the recorded regression run used:
 
 ```sh
 PYTHON="$PWD/../.venv/bin/python"
@@ -100,7 +108,7 @@ FAILED tests/test_service_regression.py::test_unusable_reply[incomplete] - As...
 FAILED tests/test_service_regression.py::test_unusable_reply[unknown] - Asser...
 FAILED tests/test_service_regression.py::test_unusable_reply[date] - Assertio...
 FAILED tests/test_service_regression.py::test_concurrent_requests[False] - As...
-FAILED tests/test_service_regression.py::test_concurrent_requests[True] - Ass...
+FAILED tests/test_service_regression.py::test_concurrent_requests[True] - As...
 FAILED tests/test_service_regression.py::test_transport_error[ReadTimeout-504-REGISTRY_TIMEOUT]
 FAILED tests/test_service_regression.py::test_transport_error[ConnectError-502-REGISTRY_FAILURE]
 FAILED tests/test_service_regression.py::test_parallel_replay - assert 5 == 1
@@ -109,12 +117,7 @@ FAILED tests/test_service_regression.py::test_throttle_in_successful_http_respon
 28 failed, 2 passed, 1 warning in 2.91s
 ```
 
-All 28 failures were assertion failures. The original already passed the independent
-checks without a submission ID and the missing-organization check on /charge-log.
-It also correctly returned an unbilled 502 on upstream 503. The outage regression
-caught the raw HTML in logs and verifies a fresh attempt after recovery.
-
-### After
+After the fix, the recorded regression run used:
 
 ```sh
 PYTHON="$PWD/../.venv/bin/python"
@@ -126,50 +129,22 @@ PYTHON="$PWD/../.venv/bin/python"
 30 passed, 1 warning in 3.20s
 ```
 
-### Service behaviour and limits
+The reported Part 4 full-suite run after the circuit breaker was added was:
 
-The service accepts both entity formats and renders the legacy response before
-booking a charge. Only a valid result or explicit no-match can be charged.
-A matching concurrent request waits for the owner and retries if the owner fails.
-A different body conflicts immediately. The comparison uses a digest of the full
-JSON object after normalizing only the registration number. Each actual lookup
-uses a fresh provider UUID for the same partner-scope reasons as the wrapper.
+```text
+84 passed, 0 failed, 12 warnings
+```
 
-The ledger, successful submissions and in-flight coordination are local to one
-process. Multiple workers or restarts require a shared transactional ledger and
-submission store for the same guarantees. Upstream outages and E214 can still
-occur. The service returns an unbilled error and permits a later attempt.
+All 28 failures were behavioural assertions. The original also passed the
+independent checks without a submission ID and the missing-organization check
+on `/charge-log`. It returned an unbilled 502 on an upstream 503. The outage
+regression caught raw HTML in logs and checked a fresh attempt after recovery.
 
-## Part 4 — Wrapper deadlines and retries
+## Time spent and remaining work
 
-`POST /v1/validate` starts an **11-second** deadline before reading the body.
-It includes waiting for a matching submission, worker queue time, provider calls
-and backoff. Each attempt gets at most **3.5 seconds**, capped by the remaining
-budget. A monotonic clock determines the remaining time. HTTPX applies timeouts
-per I/O phase, so an asynchronous timer also bounds the whole attempt and a
-second timer bounds the request. Expiry returns HTTP 504, `REGISTRY_TIMEOUT`,
-with `billed: false`. An expired waiter leaves the original lookup alone.
-
-| Outcome | Automatic retry policy |
-|---|---|
-| Connect error, connect timeout or pool timeout | Up to two retries (three attempts total). Wait 250 ms then 500 ms to give connectivity or the pool time to recover. Stop if the next delay would consume the remaining budget. |
-| Read/write timeout or attempt timer expires | Return 504. The request may already have reached the provider. |
-| HTTP 429 or E388 inside HTTP 200 | Return 429 immediately. Every throttle consumes provider quota. |
-| Any other delivered response, including 5xx, malformed JSON or unusable DONE | No retry. A delivered answer may be cached or billable. |
-| Other transport failure | Return 502 because delivery is uncertain. |
-
-Only failures before sending are automatically retried. Exhausted connection
-errors return 502 and exhausted timeouts return 504. Each attempt gets a new
-`X-Call-Id`. A timeout before delivery leaves no stored key under the provider
-contract. Reusing a delivered key would replay its answer. The wrapper never
-automatically repeats a delivered lookup. A fresh client request after failure
-also gets a new key. Only a successful final result can book a customer charge.
-
-A synchronous HTTP worker can finish after the caller times out. Only the
-awaiting request can publish a result or charge, so a late worker cannot do
-either. A fresh submission after an ambiguous timeout may still consume provider
-quota if the earlier call completed upstream.
-
-The offline tests use HTTPX MockTransport because Starlette TestClient ignores
-HTTP timeouts. A virtual clock checks the 3.5 + 0.25 + 3.5 + 0.5 + 3.25 second
-schedule. Short real timers check stalled I/O, backoff and submission waiting.
+- Elapsed time reported at the documentation check: **1 hour 44 minutes,
+  including breaks**. Active work time was not separately tracked.
+- Rerun the full suite after reviewing the latest changes, then commit and push
+  the remaining work.
+- Final step: share the private repository with the reviewer named in the email
+  and reply to that email with the repository link.
