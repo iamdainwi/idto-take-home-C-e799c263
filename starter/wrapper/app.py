@@ -1,0 +1,324 @@
+from datetime import datetime
+from decimal import Decimal
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from starlette.concurrency import run_in_threadpool
+
+from common.envelope import SUCCESS_CODES, envelope
+
+PROVIDER_URL = os.environ.get("PROVIDER_URL", "http://127.0.0.1:9000")
+PRICE_PER_CHECK = Decimal("6.00")
+REG_PATTERN = re.compile(r"[0-9]{2}[A-Z]{4}[0-9]{4}[A-Z]{2}[0-9]{3}")
+
+log = logging.getLogger("wrapper")
+if not log.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+app = FastAPI(title="Wrapper Service", version="1.0.0")
+http = httpx.Client(timeout=30.0)
+
+STATE_LOCK = threading.Lock()
+LEDGER: list[dict] = []
+SUBMISSIONS: dict[tuple[str, str], dict] = {}
+IN_FLIGHT: dict[tuple[str, str], threading.Event] = {}
+
+
+def mask_registration_number(reg_no: str) -> str:
+    """Keep first 2 and last 3 characters; mask the middle 10 with asterisks."""
+    return f"{reg_no[:2]}{'*' * 10}{reg_no[-3:]}"
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _extract_org_id(request: Request) -> str | None:
+    raw = request.headers.get("X-Org-Id")
+    org_id = raw.strip() if raw else ""
+    return org_id or None
+
+
+def _extract_submission_id(request: Request) -> str | None:
+    raw = request.headers.get("X-Submission-Id")
+    if raw is None:
+        return None
+    submission_id = raw.strip()
+    return submission_id or None
+
+
+def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        if key in mapping:
+            value = mapping[key]
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            return None
+    return None
+
+
+def _normalize_date(raw_date: str) -> str | None:
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw_date, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_entity(entity: object) -> dict | None:
+    if not isinstance(entity, dict):
+        return None
+    name = _first_nonempty_str(entity, ("EntityName", "entity_name"))
+    incorp_raw = _first_nonempty_str(entity, ("IncorpDate", "incorp_date"))
+    status = _first_nonempty_str(entity, ("EntityStatus", "entity_status"))
+    if not name or not incorp_raw or not status:
+        return None
+    incorporated_on = _normalize_date(incorp_raw)
+    if not incorporated_on:
+        return None
+    return {
+        "entity_name": name,
+        "incorporated_on": incorporated_on,
+        "entity_status": status,
+    }
+
+
+def _call_provider(reg_no: str) -> tuple[str | None, str, dict | None]:
+    """Query the registry provider and map the response to (error_code, message, data)."""
+    call_id = str(uuid.uuid4())
+    started = time.monotonic()
+    try:
+        resp = http.post(
+            f"{PROVIDER_URL}/api/v3/entity/fetch",
+            json={"brn": reg_no},
+            headers={"X-Call-Id": call_id},
+        )
+    except httpx.TimeoutException:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        log.warning("provider_timeout call_id=%s elapsed_ms=%d",
+                    call_id, elapsed_ms)
+        return "REGISTRY_TIMEOUT", "The registry provider timed out.", None
+    except httpx.HTTPError as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        log.warning("provider_http_error call_id=%s elapsed_ms=%d err=%s",
+                    call_id, elapsed_ms, type(exc).__name__)
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code == 429:
+        log.warning("provider_throttled call_id=%s http=429 elapsed_ms=%d",
+                    call_id, elapsed_ms)
+        return "REGISTRY_THROTTLED", "The registry provider rate limited the request.", None
+
+    if resp.status_code != 200:
+        log.warning("provider_error call_id=%s http=%d elapsed_ms=%d",
+                    call_id, resp.status_code, elapsed_ms)
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+
+    try:
+        payload = resp.json(parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        log.warning("provider_malformed_json call_id=%s elapsed_ms=%d",
+                    call_id, elapsed_ms)
+        return "REGISTRY_FAILURE", "The registry provider returned an unreadable response.", None
+
+    if not isinstance(payload, dict):
+        log.warning("provider_non_object call_id=%s elapsed_ms=%d",
+                    call_id, elapsed_ms)
+        return "REGISTRY_FAILURE", "The registry provider returned an unreadable response.", None
+
+    state = payload.get("state")
+    code = payload.get("code")
+    log.info("provider_reply call_id=%s http=%d elapsed_ms=%d",
+             call_id, resp.status_code, elapsed_ms)
+
+    if state == "FAILED":
+        if code == "E117":
+            return "MALFORMED_REQUEST", "Registration number was rejected by the registry.", None
+        if code == "E388":
+            return "REGISTRY_THROTTLED", "The registry provider rate limited the request.", None
+        return "REGISTRY_FAILURE", "The registry lookup could not be completed.", None
+
+    if state != "DONE" or "entity" not in payload:
+        return "REGISTRY_FAILURE", "The registry provider returned an unusable response.", None
+
+    entity = payload["entity"]
+    if entity is None:
+        return "NO_MATCH", "No company matches this registration number.", None
+
+    parsed = _parse_entity(entity)
+    if parsed is None:
+        return "REGISTRY_FAILURE", "The registry provider returned an unusable entity record.", None
+
+    data = {
+        "registration_number_masked": mask_registration_number(reg_no),
+        **parsed,
+    }
+    return None, "Company found.", data
+
+
+def _record_charge_locked(org_id: str, submission_id: str | None, error_code: str | None) -> None:
+    LEDGER.append({
+        "org_id": org_id,
+        "submission_id": submission_id,
+        "error_code": error_code,
+        "amount": PRICE_PER_CHECK,
+    })
+    log.info("charge_booked error_code=%s amount=%.2f",
+             error_code, PRICE_PER_CHECK)
+
+
+def _lookup_and_bill(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str):
+    error_code, message, data = _call_provider(reg_no)
+    if error_code not in SUCCESS_CODES:
+        return envelope(error_code, message, billed=False)
+
+    # JSONResponse encodes immediately. Only commit results we can return and replay.
+    try:
+        response = envelope(error_code, message, data, billed=True)
+    except (ValueError, TypeError, RecursionError):
+        log.warning("provider_unserializable_result")
+        return envelope("REGISTRY_FAILURE", "The registry provider returned an unusable response.")
+
+    with STATE_LOCK:
+        _record_charge_locked(org_id, submission_id, error_code)
+        if submission_id is not None:
+            SUBMISSIONS[(org_id, submission_id)] = {
+                "body": canonical_body,
+                "error_code": error_code,
+                "message": message,
+                "data": data,
+            }
+    return response
+
+
+def _execute_validation(org_id: str, submission_id: str | None, reg_no: str, canonical_body: str):
+    """Coordinate submission-id deduplication/in-flight waiting and run provider validation."""
+    if submission_id is None:
+        return _lookup_and_bill(org_id, None, reg_no, canonical_body)
+
+    key = (org_id, submission_id)
+    while True:
+        with STATE_LOCK:
+            saved = SUBMISSIONS.get(key)
+            if saved is not None:
+                if saved["body"] == canonical_body:
+                    log.info("submission_replay error_code=%s",
+                             saved["error_code"])
+                    return envelope(
+                        saved["error_code"],
+                        saved["message"],
+                        saved["data"],
+                        billed=False,
+                        replayed=True,
+                    )
+                return envelope(
+                    "SUBMISSION_CONFLICT",
+                    "Submission ID has already been used with a different request body.",
+                )
+
+            in_flight_done = IN_FLIGHT.get(key)
+            if in_flight_done is None:
+                done_event = threading.Event()
+                IN_FLIGHT[key] = done_event
+                break
+
+        log.info("submission_wait_inflight")
+        in_flight_done.wait()
+
+    try:
+        return _lookup_and_bill(org_id, submission_id, reg_no, canonical_body)
+    finally:
+        with STATE_LOCK:
+            if IN_FLIGHT.get(key) is done_event:
+                del IN_FLIGHT[key]
+            done_event.set()
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, _exc: RequestValidationError):
+    return envelope("MALFORMED_REQUEST", "Invalid request.")
+
+
+@app.get("/v1/health")
+def health():
+    return envelope(None, "OK", billed=False)
+
+
+@app.post("/v1/validate")
+async def validate(request: Request):
+    org_id = _extract_org_id(request)
+    submission_id = _extract_submission_id(request)
+    if org_id is None:
+        log.warning("invalid_request reason=missing_org_id")
+        return envelope("MALFORMED_REQUEST", "Missing X-Org-Id header.")
+
+    raw_body = await request.body()
+    if not raw_body:
+        log.warning("invalid_request reason=empty_body")
+        return envelope("MALFORMED_REQUEST", "Request body is required.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError):
+        log.warning("invalid_request reason=invalid_json")
+        return envelope("MALFORMED_REQUEST", "Request body must be valid JSON.")
+
+    if not isinstance(payload, dict):
+        log.warning("invalid_request reason=non_object_json")
+        return envelope("MALFORMED_REQUEST", "Request body must be a JSON object.")
+
+    raw_reg = payload.get("registration_number")
+    if not isinstance(raw_reg, str):
+        log.warning("invalid_request reason=invalid_registration_number_type")
+        return envelope("MALFORMED_REQUEST", "registration_number must be a string.")
+
+    if "purpose" in payload and payload["purpose"] is not None and not isinstance(payload["purpose"], str):
+        log.warning("invalid_request reason=invalid_purpose_type")
+        return envelope("MALFORMED_REQUEST", "purpose must be a string.")
+
+    reg_no = raw_reg.strip().upper()
+    if not REG_PATTERN.fullmatch(reg_no):
+        log.warning("invalid_request reason=invalid_registration_number_format")
+        return envelope("MALFORMED_REQUEST", "registration_number format is invalid.")
+
+    canonical_body = json.dumps({**payload, "registration_number": reg_no}, sort_keys=True)
+    log.info("request_received registration_number=%s",
+             mask_registration_number(reg_no))
+
+    return await run_in_threadpool(_execute_validation, org_id, submission_id, reg_no, canonical_body)
+
+
+@app.get("/v1/billing")
+def billing(request: Request):
+    org_id = _extract_org_id(request)
+    if org_id is None:
+        return envelope("MALFORMED_REQUEST", "Missing X-Org-Id header.")
+
+    with STATE_LOCK:
+        org_charges = [
+            {
+                "submission_id": row["submission_id"],
+                "error_code": row["error_code"],
+                "amount": f"{row['amount']:.2f}",
+            }
+            for row in LEDGER
+            if row["org_id"] == org_id
+        ]
+        total = sum((row["amount"] for row in LEDGER if row["org_id"] == org_id), Decimal("0.00"))
+
+    return {
+        "org_id": org_id,
+        "currency": "INR",
+        "total": f"{total:.2f}",
+        "charges": org_charges,
+    }

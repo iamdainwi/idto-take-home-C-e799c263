@@ -37,3 +37,19 @@ curl -s -X POST localhost:9000/_mode/slow
 | `tests/` | `conftest.py` wires the service and your wrapper to the mock in-process. `helpers.py` checks the envelope. |
 | `wrapper/` | Create this. Your new integration (Part 1). |
 | `docs/` | Create this. Your documents (Parts 2, 5 and 6). |
+
+## Wrapper deduplication
+
+The wrapper generates a fresh UUID v4 for the provider's `X-Call-Id` on each
+outbound attempt. The provider shares one key space across all our customers.
+Forwarding a submission ID directly could return another organization's result
+when two customers choose the same ID.
+
+Within one wrapper process, we coordinate concurrent requests and cache successful
+lookups (including `NO_MATCH`) by organization and submission ID. Matching replays
+skip the provider and incur no additional charge. Failed attempts leave no cached
+result. A retry gets a new UUID, as the provider requires after a timeout.
+Requests without a submission ID are independent lookups.
+
+The ledger and submission cache live in memory. Restarting the process clears
+both, and separate workers do not share them.
